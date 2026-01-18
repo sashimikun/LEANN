@@ -92,6 +92,14 @@ class LeannBackendSearcherInterface(ABC):
         """
         pass
 
+    @abstractmethod
+    def warmup(self, **kwargs) -> None:
+        """
+        Initialize and warm up backend resources (e.g. embedding server).
+        Should be non-blocking where possible.
+        """
+        pass
+
 
 class LeannBackendFactoryInterface(ABC):
     """Backend factory interface"""

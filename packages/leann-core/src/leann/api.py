@@ -129,12 +129,13 @@ class PassageManager:
     def __init__(
         self, passage_sources: list[dict[str, Any]], metadata_file_path: Optional[str] = None
     ):
-        self.offset_maps: dict[str, dict[str, int]] = {}
+        self.offset_maps: dict[str, Union[dict[str, int], str]] = {}
         self.passage_files: dict[str, str] = {}
         # Avoid materializing a single gigantic global map to reduce memory
         # footprint on very large corpora (e.g., 60M+ passages). Instead, keep
         # per-shard maps and do a lightweight per-shard lookup on demand.
         self._total_count: int = 0
+        self._total_count_loaded: bool = False
         self.filter_engine = MetadataFilterEngine()  # Initialize filter engine
 
         # Derive index base name for standard sibling fallbacks, e.g., <index_name>.passages.*
@@ -203,17 +204,38 @@ class PassageManager:
             if not Path(index_file).exists():
                 raise FileNotFoundError(f"Passage index file not found: {index_file}")
 
-            with open(index_file, "rb") as f:
-                offset_map: dict[str, int] = pickle.load(f)
+            # Store the path for lazy loading
+            self.offset_maps[passage_file] = index_file
+            self.passage_files[passage_file] = passage_file
+
+    def _ensure_maps_loaded(self):
+        """Lazy load offset maps if not already loaded."""
+        if self._total_count_loaded:
+            return
+
+        total_count = 0
+        for passage_file, offset_map_or_path in self.offset_maps.items():
+            if isinstance(offset_map_or_path, str):
+                logger.debug(f"Lazy loading offset map from {offset_map_or_path}")
+                with open(offset_map_or_path, "rb") as f:
+                    offset_map = pickle.load(f)
                 self.offset_maps[passage_file] = offset_map
-                self.passage_files[passage_file] = passage_file
-                self._total_count += len(offset_map)
+                total_count += len(offset_map)
+            else:
+                total_count += len(offset_map_or_path)
+
+        self._total_count = total_count
+        self._total_count_loaded = True
 
     def get_passage(self, passage_id: str) -> dict[str, Any]:
+        self._ensure_maps_loaded()
+
         # Fast path: check each shard map (there are typically few shards).
         # This avoids building a massive combined dict while keeping lookups
         # bounded by the number of shards.
         for passage_file, offset_map in self.offset_maps.items():
+            if isinstance(offset_map, str):
+                continue  # Should not happen if _ensure_maps_loaded is called
             try:
                 offset = offset_map[passage_id]
                 with open(passage_file, encoding="utf-8") as f:
@@ -274,6 +296,7 @@ class PassageManager:
         return filtered_results
 
     def __len__(self) -> int:
+        self._ensure_maps_loaded()
         return self._total_count
 
 
@@ -996,24 +1019,11 @@ class LeannSearcher:
         self.bm25_scorer: Optional[BM25Scorer] = None
 
         # Optional one-shot warmup at construction time to hide cold-start latency.
-        if self._warmup:
+        if self._warmup and self.recompute_embeddings:
             try:
-                _ = self.backend_impl.compute_query_embedding(
-                    "__LEANN_WARMUP__",
-                    use_server_if_available=self.recompute_embeddings,
-                )
+                self.backend_impl.warmup()
             except Exception as exc:
-                logger.warning(f"Warmup embedding failed (ignored): {exc}")
-
-        # Optional one-shot warmup at construction time to hide cold-start latency.
-        if self._warmup:
-            try:
-                _ = self.backend_impl.compute_query_embedding(
-                    "__LEANN_WARMUP__",
-                    use_server_if_available=self.recompute_embeddings,
-                )
-            except Exception as exc:
-                logger.warning(f"Warmup embedding failed (ignored): {exc}")
+                logger.warning(f"Warmup failed (ignored): {exc}")
 
     def search(
         self,

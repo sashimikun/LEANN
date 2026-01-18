@@ -1,4 +1,5 @@
 import json
+import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -7,6 +8,8 @@ import numpy as np
 
 from .embedding_server_manager import EmbeddingServerManager
 from .interface import LeannBackendSearcherInterface
+
+logger = logging.getLogger(__name__)
 
 
 class BaseSearcher(LeannBackendSearcherInterface, ABC):
@@ -38,7 +41,7 @@ class BaseSearcher(LeannBackendSearcherInterface, ABC):
 
         self.embedding_model = self.meta.get("embedding_model")
         if not self.embedding_model:
-            print("WARNING: embedding_model not found in meta.json. Recompute will fail.")
+            logger.warning("embedding_model not found in meta.json. Recompute will fail.")
 
         self.embedding_mode = self.meta.get("embedding_mode", "sentence-transformers")
         self.embedding_options = self.meta.get("embedding_options", {})
@@ -215,6 +218,19 @@ class BaseSearcher(LeannBackendSearcherInterface, ABC):
             Dict with 'labels' (list of lists) and 'distances' (ndarray)
         """
         pass
+
+    def warmup(self, **kwargs) -> None:
+        """
+        Initialize and warm up backend resources (e.g. embedding server).
+        Starts the embedding server with warmup flag enabled.
+        """
+        try:
+            passages_source_file = self.index_dir / f"{self.index_path.name}.meta.json"
+            self._ensure_server_running(
+                str(passages_source_file.resolve()), port=None, enable_warmup=True
+            )
+        except Exception as e:
+            logger.warning(f"⚠️ Warmup failed: {e}")
 
     def __del__(self):
         """Ensures the embedding server is stopped when the searcher is destroyed."""
