@@ -9,11 +9,12 @@ import logging
 import os
 import subprocess
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 import numpy as np
 import tiktoken
 import torch
+from PIL import Image
 
 from .settings import resolve_ollama_host, resolve_openai_api_key, resolve_openai_base_url
 
@@ -384,6 +385,10 @@ def compute_embeddings(
         )
     elif mode == "gemini":
         return compute_embeddings_gemini(texts, model_name, is_build=is_build)
+    elif mode == "clip":
+        return compute_embeddings_clip(
+            texts, model_name, is_build=is_build, batch_size=batch_size
+        )
     else:
         raise ValueError(f"Unsupported embedding mode: {mode}")
 
@@ -1242,6 +1247,77 @@ def compute_embeddings_ollama(
     logger.info(f"Generated {len(embeddings)} embeddings, dimension: {embeddings.shape[1]}")
 
     return embeddings
+
+
+def compute_embeddings_clip(
+    inputs: list[str],
+    model_name: str,
+    device: str = "auto",
+    batch_size: int = 32,
+    is_build: bool = False,
+) -> np.ndarray:
+    """
+    Compute embeddings for images or text using CLIP model via SentenceTransformer.
+    Automatically detects if input strings are image paths and loads them.
+    """
+    try:
+        from sentence_transformers import SentenceTransformer
+    except ImportError as e:
+        raise ImportError(f"sentence-transformers not installed: {e}")
+
+    # Auto-detect device
+    if device == "auto":
+        env_device = os.getenv("LEANN_EMBEDDING_DEVICE")
+        if env_device:
+            device = env_device
+        elif torch.cuda.is_available():
+            device = "cuda"
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            device = "mps"
+        else:
+            device = "cpu"
+
+    logger.info(f"Computing CLIP embeddings for {len(inputs)} items using model '{model_name}' on {device}")
+
+    # Process inputs: load images if paths exist
+    processed_inputs: list[Union[str, Image.Image]] = []
+    for item in inputs:
+        # Check if item is a path to an existing image file
+        if (
+            isinstance(item, str)
+            and os.path.exists(item)
+            and item.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff"))
+        ):
+            try:
+                processed_inputs.append(Image.open(item))
+            except Exception as e:
+                logger.warning(f"Failed to open image {item}: {e}. Treating as text.")
+                processed_inputs.append(item)
+        else:
+            processed_inputs.append(item)
+
+    # Cache key for CLIP model
+    cache_key = f"clip_{model_name}_{device}"
+
+    if cache_key in _model_cache:
+        model = _model_cache[cache_key]
+    else:
+        logger.info(f"Loading CLIP model: {model_name}")
+        model = SentenceTransformer(model_name, device=device)
+        _model_cache[cache_key] = model
+
+    # Compute embeddings
+    with torch.no_grad():
+        embeddings = model.encode(
+            processed_inputs,
+            batch_size=batch_size,
+            show_progress_bar=is_build,
+            convert_to_numpy=True,
+            device=device,
+        )
+
+    # Ensure float32
+    return embeddings.astype(np.float32)
 
 
 def compute_embeddings_gemini(
