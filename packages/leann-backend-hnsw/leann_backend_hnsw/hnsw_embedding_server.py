@@ -61,6 +61,7 @@ def create_hnsw_embedding_server(
     model_name: str = "sentence-transformers/all-mpnet-base-v2",
     distance_metric: str = "mips",
     embedding_mode: str = "sentence-transformers",
+    warmup: bool = False,
 ):
     """
     Create and start a ZMQ-based embedding server for HNSW backend.
@@ -113,6 +114,26 @@ def create_hnsw_embedding_server(
     except Exception:
         embedding_dim = 0
     logger.info(f"Loaded PassageManager with {len(passages)} passages from metadata")
+
+    # Start background warmup if requested
+    if warmup:
+        def warmup_model():
+            logger.info("Starting background model warmup...")
+            try:
+                # Use a dummy text to trigger model loading
+                compute_embeddings(
+                    ["warmup"],
+                    model_name,
+                    mode=embedding_mode,
+                    provider_options=PROVIDER_OPTIONS,
+                )
+                logger.info("Background model warmup completed.")
+            except Exception as e:
+                logger.error(f"Background model warmup failed: {e}")
+
+        warmup_thread = threading.Thread(target=warmup_model, daemon=True)
+        warmup_thread.start()
+        logger.info("Warmup thread started")
 
     # Attempt to load ID map (maps FAISS integer labels -> passage IDs)
     id_map: list[str] = []
@@ -492,6 +513,9 @@ if __name__ == "__main__":
         choices=["sentence-transformers", "openai", "mlx", "ollama"],
         help="Embedding backend mode",
     )
+    parser.add_argument(
+        "--warmup", action="store_true", help="Warm up the model on start"
+    )
 
     args = parser.parse_args()
 
@@ -502,4 +526,5 @@ if __name__ == "__main__":
         model_name=args.model_name,
         distance_metric=args.distance_metric,
         embedding_mode=args.embedding_mode,
+        warmup=args.warmup,
     )
