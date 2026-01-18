@@ -597,6 +597,50 @@ Examples:
                 print("\n💡 Create your first index:")
                 print("   leann build my-docs --docs ./documents")
 
+    def _find_files_limited(
+        self, root_path: Path, pattern: str, max_depth: int = 3
+    ) -> list[Path]:
+        """Find files with depth limit to avoid scanning entire trees."""
+        import collections
+
+        matches = []
+        # Use a queue for BFS: (path, current_depth)
+        queue = collections.deque([(root_path, 0)])
+
+        while queue:
+            current_path, depth = queue.popleft()
+
+            # Check files in current directory
+            try:
+                # Iterate once to separate files and dirs
+                entries = list(current_path.iterdir())
+            except (OSError, PermissionError):
+                continue
+
+            for entry in entries:
+                if entry.is_file():
+                    if entry.match(pattern):
+                        matches.append(entry)
+                elif entry.is_dir():
+                    # Stop traversing if we hit max depth
+                    if depth >= max_depth:
+                        continue
+                    # Skip common heavy directories to improve performance
+                    if entry.name in {
+                        ".git",
+                        "node_modules",
+                        "__pycache__",
+                        ".venv",
+                        "venv",
+                        ".cache",
+                        "Library",  # macOS
+                        "AppData",  # Windows
+                    }:
+                        continue
+                    queue.append((entry, depth + 1))
+
+        return matches
+
     def _discover_indexes_in_project(
         self, project_path: Path, exclude_dirs: Optional[list[Path]] = None
     ):
@@ -642,8 +686,11 @@ Examples:
                     )
 
         # 2. Apps format: *.leann.meta.json files anywhere in the project
+        # Use limited depth search instead of rglob to prevent scanning entire filesystem (e.g. $HOME)
         cli_indexes_dir = project_path / ".leann" / "indexes"
-        for meta_file in project_path.rglob("*.leann.meta.json"):
+        found_meta_files = self._find_files_limited(project_path, "*.leann.meta.json", max_depth=3)
+
+        for meta_file in found_meta_files:
             if meta_file.is_file():
                 # Skip CLI-built indexes (which store meta under .leann/indexes/<name>/)
                 try:
@@ -755,7 +802,8 @@ Examples:
             seen_app_meta = set()
 
             # 2a) by file base
-            for meta_file in project_path.rglob(f"{index_name}.leann.meta.json"):
+            found_meta_files = self._find_files_limited(project_path, f"{index_name}.leann.meta.json", max_depth=3)
+            for meta_file in found_meta_files:
                 if meta_file.is_file():
                     # Skip CLI-built indexes' meta under .leann/indexes
                     try:
@@ -782,7 +830,8 @@ Examples:
                     )
 
             # 2b) by parent directory name
-            for meta_file in project_path.rglob("*.leann.meta.json"):
+            found_meta_files = self._find_files_limited(project_path, "*.leann.meta.json", max_depth=3)
+            for meta_file in found_meta_files:
                 if meta_file.is_file() and meta_file.parent.name == index_name:
                     # Skip CLI-built indexes' meta under .leann/indexes
                     try:
