@@ -3,6 +3,7 @@ This file contains the core API for the LEANN project, now definitively updated
 with the correct, original embedding logic from the user's reference code.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -464,6 +465,14 @@ class LeannBuilder:
         chunk_data = {"id": passage_id, "text": text, "metadata": metadata}
         self.chunks.append(chunk_data)
 
+    def _compute_file_hash(self, file_path: str) -> Optional[str]:
+        """Compute MD5 hash of a file."""
+        try:
+            with open(file_path, "rb") as f:
+                return hashlib.md5(f.read()).hexdigest()
+        except Exception:
+            return None
+
     def build_index(self, index_path: str):
         if not self.chunks:
             raise ValueError("No chunks added.")
@@ -524,15 +533,103 @@ class LeannBuilder:
                 offset_map[chunk["id"]] = offset
         with open(offset_file, "wb") as f:
             pickle.dump(offset_map, f)
-        texts_to_embed = [c["text"] for c in self.chunks]
-        embeddings = compute_embeddings(
-            texts_to_embed,
-            self.embedding_model,
-            self.embedding_mode,
-            use_server=False,
-            is_build=True,
-            provider_options=self.embedding_options,
-        )
+
+        # --- Incremental Embedding Logic ---
+        embeddings_cache_file = index_dir / f"{index_name}.embeddings_cache.pkl"
+        embeddings_cache: dict[str, list[np.ndarray]] = {}
+
+        if embeddings_cache_file.exists():
+            try:
+                with open(embeddings_cache_file, "rb") as f:
+                    embeddings_cache = pickle.load(f)
+                logger.info(f"Loaded embeddings cache with {len(embeddings_cache)} entries.")
+            except Exception as e:
+                logger.warning(f"Failed to load embeddings cache: {e}")
+
+        # Group chunks by file path
+        files_map: dict[str, list[tuple[int, str]]] = defaultdict(list)
+        chunks_without_file: list[tuple[int, str]] = []
+
+        for i, chunk in enumerate(self.chunks):
+            text = chunk["text"]
+            file_path = chunk.get("metadata", {}).get("file_path")
+            if file_path:
+                files_map[file_path].append((i, text))
+            else:
+                chunks_without_file.append((i, text))
+
+        embeddings_by_index: dict[int, np.ndarray] = {}
+        texts_to_compute: list[str] = []
+        compute_indices: list[int] = []
+        file_pending_map: dict[str, list[tuple[int, str]]] = {}
+        new_cache: dict[str, list[np.ndarray]] = {}
+
+        # Process files
+        for file_path, chunks in files_map.items():
+            fhash = self._compute_file_hash(file_path)
+
+            # Check cache
+            if fhash and fhash in embeddings_cache and len(embeddings_cache[fhash]) == len(chunks):
+                # Cache hit
+                cached_embs = embeddings_cache[fhash]
+                for k, (global_idx, _) in enumerate(chunks):
+                    embeddings_by_index[global_idx] = cached_embs[k]
+                new_cache[fhash] = cached_embs
+            else:
+                # Cache miss (changed or new)
+                if fhash:
+                    file_pending_map[fhash] = chunks
+
+                for global_idx, text in chunks:
+                    texts_to_compute.append(text)
+                    compute_indices.append(global_idx)
+
+        # Process chunks without file path (always recompute)
+        for global_idx, text in chunks_without_file:
+            texts_to_compute.append(text)
+            compute_indices.append(global_idx)
+
+        # Compute missing embeddings
+        if texts_to_compute:
+            logger.info(f"Computing embeddings for {len(texts_to_compute)} new/modified chunks...")
+            computed_embs = compute_embeddings(
+                texts_to_compute,
+                self.embedding_model,
+                self.embedding_mode,
+                use_server=False,
+                is_build=True,
+                provider_options=self.embedding_options,
+            )
+
+            # Distribute computed embeddings
+            for k, global_idx in enumerate(compute_indices):
+                embeddings_by_index[global_idx] = computed_embs[k]
+
+            # Update new_cache for processed files
+            for fhash, chunks in file_pending_map.items():
+                file_embs = []
+                for global_idx, _ in chunks:
+                    file_embs.append(embeddings_by_index[global_idx])
+                new_cache[fhash] = file_embs
+        else:
+            logger.info("All embeddings retrieved from cache!")
+
+        # Construct final embeddings array
+        if not embeddings_by_index:
+             raise ValueError("No embeddings were generated or retrieved.")
+
+        sorted_indices = sorted(embeddings_by_index.keys())
+        final_embeddings_list = [embeddings_by_index[i] for i in sorted_indices]
+        embeddings = np.array(final_embeddings_list, dtype=np.float32)
+
+        # Save cache
+        try:
+            with open(embeddings_cache_file, "wb") as f:
+                pickle.dump(new_cache, f)
+            logger.info(f"Saved embeddings cache with {len(new_cache)} entries.")
+        except Exception as e:
+            logger.warning(f"Failed to save embeddings cache: {e}")
+
         string_ids = [chunk["id"] for chunk in self.chunks]
         # Persist ID map alongside index so backends that return integer labels can remap to passage IDs
         try:
@@ -711,7 +808,7 @@ class LeannBuilder:
             is_compact = self.backend_kwargs.get("is_compact", True)
             is_recompute = self.backend_kwargs.get("is_recompute", True)
             meta_data["is_compact"] = is_compact
-            meta_data["is_pruned"] = bool(is_recompute)
+            meta_data["is_recompute"] = bool(is_recompute)
 
         with open(leann_meta_path, "w", encoding="utf-8") as f:
             json.dump(meta_data, f, indent=2)
@@ -1372,7 +1469,6 @@ class LeannSearcher:
         try:
             self.cleanup()
         except Exception:
-            # Avoid noisy errors during interpreter shutdown
             pass
 
 
