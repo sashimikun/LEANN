@@ -21,6 +21,7 @@ from leann_backend_hnsw.convert_to_csr import prune_hnsw_embeddings_inplace
 
 from leann.interactive_utils import create_api_session
 from leann.interface import LeannBackendSearcherInterface
+from leann.obsidian_reader import read_obsidian_vault
 
 from .chat import get_llm
 from .embedding_server_manager import EmbeddingServerManager
@@ -463,6 +464,24 @@ class LeannBuilder:
         passage_id = metadata.get("id", str(len(self.chunks)))
         chunk_data = {"id": passage_id, "text": text, "metadata": metadata}
         self.chunks.append(chunk_data)
+
+    def add_obsidian_vault(self, vault_path: str):
+        """
+        Reads an Obsidian vault and adds all markdown files as documents,
+        preserving wikilinks and backlinks in metadata.
+        """
+        logger.info(f"Reading Obsidian vault from {vault_path}...")
+        documents = read_obsidian_vault(vault_path)
+        logger.info(f"Found {len(documents)} documents in vault.")
+
+        for doc in documents:
+            # Ensure ID from obsidian reader is used
+            if "id" in doc and "id" not in doc["metadata"]:
+                doc["metadata"]["id"] = doc["id"]
+            self.add_text(
+                text=doc["text"],
+                metadata=doc["metadata"]
+            )
 
     def build_index(self, index_path: str):
         if not self.chunks:
@@ -1005,15 +1024,7 @@ class LeannSearcher:
             except Exception as exc:
                 logger.warning(f"Warmup embedding failed (ignored): {exc}")
 
-        # Optional one-shot warmup at construction time to hide cold-start latency.
-        if self._warmup:
-            try:
-                _ = self.backend_impl.compute_query_embedding(
-                    "__LEANN_WARMUP__",
-                    use_server_if_available=self.recompute_embeddings,
-                )
-            except Exception as exc:
-                logger.warning(f"Warmup embedding failed (ignored): {exc}")
+
 
     def search(
         self,
@@ -1030,6 +1041,7 @@ class LeannSearcher:
         use_grep: bool = False,
         gemma: float = 1.0,
         provider_options: Optional[dict[str, Any]] = None,
+        graph_traversal: bool = False,
         **kwargs,
     ) -> list[SearchResult]:
         """
@@ -1187,6 +1199,44 @@ class LeannSearcher:
             logger.info(
                 f"  Combined {len(hybrid_scores)} unique documents from vector and BM25 search"
             )
+
+        # Handle graph traversal
+        if graph_traversal and "labels" in results and "distances" in results:
+            logger.info("  🕸️  Graph traversal enabled")
+            original_ids = results["labels"][0]
+            original_scores = results["distances"][0]
+
+            new_ids = list(original_ids)
+            new_scores = list(original_scores)
+            seen_ids = set(original_ids)
+
+            added_count = 0
+            for doc_id, score in zip(original_ids, original_scores):
+                try:
+                    passage_data = self.passage_manager.get_passage(doc_id)
+                    metadata = passage_data.get("metadata", {})
+                    wikilinks = metadata.get("wikilinks", [])
+                    backlinks = metadata.get("backlinks", [])
+
+                    linked_ids = set(wikilinks + backlinks)
+
+                    for linked_id in linked_ids:
+                        if linked_id not in seen_ids:
+                            # Verify existence
+                            try:
+                                self.passage_manager.get_passage(linked_id)
+                                new_ids.append(linked_id)
+                                new_scores.append(score * 0.9) # Decay score
+                                seen_ids.add(linked_id)
+                                added_count += 1
+                            except KeyError:
+                                pass
+                except KeyError:
+                    pass
+
+            results["labels"] = [new_ids]
+            results["distances"] = [new_scores]
+            logger.info(f"  🕸️  Added {added_count} related notes via graph traversal")
 
         search_time = time.time() - start_time
         logger.info(f"  Search time in search() LEANN searcher: {search_time} seconds")
