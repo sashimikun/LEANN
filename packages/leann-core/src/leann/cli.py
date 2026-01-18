@@ -330,6 +330,17 @@ Examples:
             default=None,
             help="Prompt template to prepend to query for embedding (e.g., 'query: ' for search)",
         )
+        search_parser.add_argument(
+            "--gamma",
+            type=float,
+            default=1.0,
+            help="Weight for vector search in hybrid search (0.0-1.0). 1.0 = pure vector, 0.0 = pure keyword.",
+        )
+        search_parser.add_argument(
+            "--hybrid",
+            action="store_true",
+            help="Enable hybrid search with balanced weighting (sets gamma=0.5 if not specified)",
+        )
 
         # Ask command
         ask_parser = subparsers.add_parser("ask", help="Ask questions")
@@ -394,6 +405,17 @@ Examples:
             type=str,
             default=None,
             help="API key for cloud LLM providers (OpenAI, Anthropic)",
+        )
+        ask_parser.add_argument(
+            "--gamma",
+            type=float,
+            default=1.0,
+            help="Weight for vector search in hybrid search (0.0-1.0). 1.0 = pure vector, 0.0 = pure keyword.",
+        )
+        ask_parser.add_argument(
+            "--hybrid",
+            action="store_true",
+            help="Enable hybrid search with balanced weighting (sets gamma=0.5 if not specified)",
         )
 
         # List command
@@ -1622,6 +1644,11 @@ Examples:
         if args.embedding_prompt_template:
             provider_options["prompt_template"] = args.embedding_prompt_template
 
+        # Handle hybrid search arguments
+        gamma = args.gamma
+        if args.hybrid and gamma == 1.0:
+            gamma = 0.5
+
         searcher = LeannSearcher(index_path=index_path)
         results = searcher.search(
             query,
@@ -1632,6 +1659,7 @@ Examples:
             recompute_embeddings=args.recompute_embeddings,
             pruning_strategy=args.pruning_strategy,
             provider_options=provider_options if provider_options else None,
+            gamma=gamma,
         )
 
         print(f"Search results for '{query}' (top {len(results)}):")
@@ -1693,6 +1721,11 @@ Examples:
             llm_kwargs["thinking_budget"] = args.thinking_budget
 
         def _ask_once(prompt: str) -> None:
+            # Handle hybrid search arguments
+            gamma = args.gamma
+            if args.hybrid and gamma == 1.0:
+                gamma = 0.5
+
             query_start_time = time.time()
             response = chat.ask(
                 prompt,
@@ -1703,6 +1736,7 @@ Examples:
                 recompute_embeddings=args.recompute_embeddings,
                 pruning_strategy=args.pruning_strategy,
                 llm_kwargs=llm_kwargs,
+                gamma=gamma,
             )
             query_completion_time = time.time() - query_start_time
             print(f"LEANN: {response}")
