@@ -433,6 +433,9 @@ class LeannBuilder:
             elif "cohere" in current_mode_lower or "cohere" in current_model_lower:
                 if "embed" in current_model_lower:
                     is_normalized = True
+            # CLIP patterns
+            elif "clip" in current_mode_lower or "clip" in current_model_lower:
+                is_normalized = True
 
         # Handle distance metric
         if is_normalized and "distance_metric" not in backend_kwargs:
@@ -462,6 +465,15 @@ class LeannBuilder:
             metadata = {}
         passage_id = metadata.get("id", str(len(self.chunks)))
         chunk_data = {"id": passage_id, "text": text, "metadata": metadata}
+        self.chunks.append(chunk_data)
+
+    def add_image(self, image_path: str, metadata: Optional[dict[str, Any]] = None):
+        """Add an image to the index."""
+        if metadata is None:
+            metadata = {}
+        passage_id = metadata.get("id", str(len(self.chunks)))
+        # Store image path in "text" field as compute_embeddings_clip expects paths
+        chunk_data = {"id": passage_id, "text": image_path, "metadata": metadata}
         self.chunks.append(chunk_data)
 
     def build_index(self, index_path: str):

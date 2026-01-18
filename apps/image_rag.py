@@ -1,219 +1,127 @@
-#!/usr/bin/env python3
 """
-CLIP Image RAG Application
-
-This application enables RAG (Retrieval-Augmented Generation) on images using CLIP embeddings.
-You can index a directory of images and search them using text queries.
-
-Usage:
-    python -m apps.image_rag --image-dir ./my_images/ --query "a sunset over mountains"
-    python -m apps.image_rag --image-dir ./my_images/ --interactive
+Image RAG example using CLIP embeddings.
+Supports searching images using text queries.
 """
 
-import argparse
-import pickle
-import tempfile
+import sys
+import os
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-from PIL import Image
-from sentence_transformers import SentenceTransformer
-from tqdm import tqdm
+# Add parent directory to path for imports
+sys.path.insert(0, str(Path(__file__).parent))
 
-from apps.base_rag_example import BaseRAGExample
-
+from base_rag_example import BaseRAGExample
+from leann.api import LeannBuilder
+from leann.registry import register_project_directory
 
 class ImageRAG(BaseRAGExample):
-    """
-    RAG application for images using CLIP embeddings.
-
-    This class provides a complete RAG pipeline for image data, including
-    CLIP embedding generation, indexing, and text-based image search.
-    """
+    """RAG example for image search using CLIP."""
 
     def __init__(self):
         super().__init__(
-            name="Image RAG",
-            description="RAG application for images using CLIP embeddings",
-            default_index_name="image_index",
+            name="Image",
+            description="Index and search images with text queries using CLIP",
+            default_index_name="test_image_files",
         )
-        # Override default embedding model to use CLIP
-        self.embedding_model_default = "clip-ViT-L-14"
-        self.embedding_mode_default = "sentence-transformers"
-        self._image_data: list[dict] = []
+        # Default to CLIP model
+        self.embedding_model_default = "clip-ViT-B-32"
 
-    def _add_specific_arguments(self, parser: argparse.ArgumentParser):
+    def _add_specific_arguments(self, parser):
         """Add image-specific arguments."""
-        image_group = parser.add_argument_group("Image Parameters")
-        image_group.add_argument(
-            "--image-dir",
+        img_group = parser.add_argument_group("Image Parameters")
+        img_group.add_argument(
+            "--data-dir",
             type=str,
-            required=True,
+            default="data/images",
             help="Directory containing images to index",
         )
-        image_group.add_argument(
+        img_group.add_argument(
             "--image-extensions",
-            type=str,
             nargs="+",
-            default=[".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"],
-            help="Image file extensions to process (default: .jpg .jpeg .png .gif .bmp .webp)",
-        )
-        image_group.add_argument(
-            "--batch-size",
-            type=int,
-            default=32,
-            help="Batch size for CLIP embedding generation (default: 32)",
+            default=[".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"],
+            help="Image file extensions to process",
         )
 
     async def load_data(self, args) -> list[dict[str, Any]]:
-        """Load images, generate CLIP embeddings, and return text descriptions."""
-        self._image_data = self._load_images_and_embeddings(args)
-        return [entry["text"] for entry in self._image_data]
+        """Load image paths."""
+        print(f"Scanning for images in: {args.data_dir}")
+        data_path = Path(args.data_dir)
+        if not data_path.exists():
+            print(f"Warning: Data directory {args.data_dir} not found.")
+            return []
 
-    def _load_images_and_embeddings(self, args) -> list[dict]:
-        """Helper to process images and produce embeddings/metadata."""
-        image_dir = Path(args.image_dir)
-        if not image_dir.exists():
-            raise ValueError(f"Image directory does not exist: {image_dir}")
-
-        print(f"📸 Loading images from {image_dir}...")
-
-        # Find all image files
         image_files = []
-        for ext in args.image_extensions:
-            image_files.extend(image_dir.rglob(f"*{ext}"))
-            image_files.extend(image_dir.rglob(f"*{ext.upper()}"))
+        extensions = [ext.lower() for ext in args.image_extensions]
 
-        if not image_files:
-            raise ValueError(
-                f"No images found in {image_dir} with extensions {args.image_extensions}"
-            )
+        for root, _, files in os.walk(data_path):
+            for file in files:
+                if any(file.lower().endswith(ext) for ext in extensions):
+                    full_path = str(Path(root) / file)
+                    image_files.append({
+                        "text": full_path, # We store path in text field for compatibility but add_image handles it
+                        "image_path": full_path,
+                        "metadata": {"filename": file, "path": full_path}
+                    })
 
-        print(f"✅ Found {len(image_files)} images")
+        print(f"Found {len(image_files)} images")
 
-        # Limit if max_items is set
-        if args.max_items > 0:
+        # Apply max_items limit if specified
+        if args.max_items > 0 and len(image_files) > args.max_items:
+            print(f"Limiting to {args.max_items} images (from {len(image_files)})")
             image_files = image_files[: args.max_items]
-            print(f"📊 Processing {len(image_files)} images (limited by --max-items)")
 
-        # Load CLIP model
-        print("🔍 Loading CLIP model...")
-        model = SentenceTransformer(self.embedding_model_default)
+        return image_files
 
-        # Process images and generate embeddings
-        print("🖼️  Processing images and generating embeddings...")
-        image_data = []
-        batch_images = []
-        batch_paths = []
+    async def build_index(self, args, items: list[dict[str, Any]]) -> str:
+        """Build LEANN index from image items."""
+        index_path = str(Path(args.index_dir) / f"{self.default_index_name}.leann")
 
-        for image_path in tqdm(image_files, desc="Processing images"):
-            try:
-                image = Image.open(image_path).convert("RGB")
-                batch_images.append(image)
-                batch_paths.append(image_path)
+        print(f"\n[Building Image Index] Creating {self.name} index...")
+        print(f"Total images: {len(items)}")
 
-                # Process in batches
-                if len(batch_images) >= args.batch_size:
-                    embeddings = model.encode(
-                        batch_images,
-                        convert_to_numpy=True,
-                        normalize_embeddings=True,
-                        batch_size=args.batch_size,
-                        show_progress_bar=False,
-                    )
+        # Use clip mode if model name contains clip (heuristic)
+        embedding_mode = args.embedding_mode
+        if "clip" in args.embedding_model.lower() and embedding_mode == "sentence-transformers":
+             embedding_mode = "clip"
+             print(f"Auto-switching embedding mode to '{embedding_mode}' for CLIP model")
 
-                    for img_path, embedding in zip(batch_paths, embeddings):
-                        image_data.append(
-                            {
-                                "text": f"Image: {img_path.name}\nPath: {img_path}",
-                                "metadata": {
-                                    "image_path": str(img_path),
-                                    "image_name": img_path.name,
-                                    "image_dir": str(image_dir),
-                                },
-                                "embedding": embedding.astype(np.float32),
-                            }
-                        )
-
-                    batch_images = []
-                    batch_paths = []
-
-            except Exception as e:
-                print(f"⚠️  Failed to process {image_path}: {e}")
-                continue
-
-        # Process remaining images
-        if batch_images:
-            embeddings = model.encode(
-                batch_images,
-                convert_to_numpy=True,
-                normalize_embeddings=True,
-                batch_size=len(batch_images),
-                show_progress_bar=False,
-            )
-
-            for img_path, embedding in zip(batch_paths, embeddings):
-                image_data.append(
-                    {
-                        "text": f"Image: {img_path.name}\nPath: {img_path}",
-                        "metadata": {
-                            "image_path": str(img_path),
-                            "image_name": img_path.name,
-                            "image_dir": str(image_dir),
-                        },
-                        "embedding": embedding.astype(np.float32),
-                    }
-                )
-
-        print(f"✅ Processed {len(image_data)} images")
-        return image_data
-
-    async def build_index(self, args, texts: list[dict[str, Any]]) -> str:
-        """Build index using pre-computed CLIP embeddings."""
-        from leann.api import LeannBuilder
-
-        if not self._image_data or len(self._image_data) != len(texts):
-            raise RuntimeError("No image data found. Make sure load_data() ran successfully.")
-
-        print("🔨 Building LEANN index with CLIP embeddings...")
         builder = LeannBuilder(
             backend_name=args.backend_name,
-            embedding_model=self.embedding_model_default,
-            embedding_mode=self.embedding_mode_default,
-            is_recompute=False,
-            distance_metric="cosine",
+            embedding_model=args.embedding_model,
+            embedding_mode=embedding_mode,
+            embedding_options=None,
             graph_degree=args.graph_degree,
-            build_complexity=args.build_complexity,
+            complexity=args.build_complexity,
             is_compact=not args.no_compact,
+            is_recompute=not args.no_recompute,
+            num_threads=1,
         )
 
-        for text, data in zip(texts, self._image_data):
-            builder.add_text(text=text, metadata=data["metadata"])
+        # Add images
+        for item in items:
+            image_path = item.get("image_path") or item.get("text")
+            metadata = item.get("metadata")
+            builder.add_image(image_path, metadata)
 
-        ids = [str(i) for i in range(len(self._image_data))]
-        embeddings = np.array([data["embedding"] for data in self._image_data], dtype=np.float32)
+        print("Building index structure...")
+        builder.build_index(index_path)
+        print(f"Index saved to: {index_path}")
 
-        with tempfile.NamedTemporaryFile(mode="wb", suffix=".pkl", delete=False) as f:
-            pickle.dump((ids, embeddings), f)
-            pkl_path = f.name
+        register_project_directory(Path.cwd())
 
-        try:
-            index_path = str(Path(args.index_dir) / f"{self.default_index_name}.leann")
-            builder.build_index_from_embeddings(index_path, pkl_path)
-            print(f"✅ Index built successfully at {index_path}")
-            return index_path
-        finally:
-            Path(pkl_path).unlink()
-
-
-def main():
-    """Main entry point for the image RAG application."""
-    import asyncio
-
-    app = ImageRAG()
-    asyncio.run(app.run())
-
+        return index_path
 
 if __name__ == "__main__":
-    main()
+    import asyncio
+
+    print("\n🖼️ Image RAG Example")
+    print("=" * 50)
+    print("\nIndex images and search them with text queries!")
+    print("\nExample queries you can try:")
+    print("- 'A picture of a dog'")
+    print("- 'Sunset over the mountains'")
+    print("- 'Screenshot of code'")
+
+    rag = ImageRAG()
+    asyncio.run(rag.run())
