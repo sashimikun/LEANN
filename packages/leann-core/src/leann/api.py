@@ -1052,7 +1052,8 @@ class LeannSearcher:
                 - Membership: "in", "not_in"
                 - String: "contains", "starts_with", "ends_with"
                 Example: {"chapter": {"<=": 5}, "tags": {"in": ["fiction", "drama"]}}
-            gemma: Weight of vector search results in hybrid search (0.0-1.0), 1 = pure vector search, 0 = pure keyword search
+            gemma: Weight of vector search results in hybrid search (0.0-1.0), 1 = pure vector search, 0 = pure keyword search.
+                   Also known as 'gamma'.
             **kwargs: Backend-specific parameters
 
         Returns:
@@ -1061,6 +1062,10 @@ class LeannSearcher:
         # Handle grep search
         if use_grep:
             return self._grep_search(query, top_k)
+
+        # Support 'gamma' alias in kwargs for API consistency
+        if "gamma" in kwargs:
+            gemma = kwargs.pop("gamma")
 
         logger.info("🔍 LeannSearcher.search() called:")
         logger.info(f"  Query: '{query}'")
@@ -1164,21 +1169,65 @@ class LeannSearcher:
 
         # Handle hybrid search
         if 0.0 < gemma < 1.0:
-            logger.info(f"  🌟 Hybrid search enabled with gemma={gemma}")
+            logger.info(f"  🌟 Hybrid search enabled with gamma={gemma}")
             BM25_WEIGHT = 1.0 - gemma
+
+            # 1. Fetch BM25 results
             bm25_results = self._bm25_search(query, top_k)
-            hybrid_scores: dict[str, float] = {}
-            # Add vector search scores (weighted by gemma)
+
+            # 2. Collect all scores
+            vector_scores: dict[str, float] = {}
+            bm25_scores: dict[str, float] = {}
+            all_doc_ids = set()
+
+            # Collect vector scores
             if "labels" in results and "distances" in results:
+                # Determine metric type (L2 vs Inner Product)
+                backend_kwargs_meta = self.meta_data.get("backend_kwargs", {})
+                metric = backend_kwargs_meta.get("distance_metric", "mips").lower()
+                is_l2 = metric == "l2"
+
                 for doc_id, score in zip(results["labels"][0], results["distances"][0]):
-                    hybrid_scores[doc_id] = gemma * score
-            # Add BM25 scores (weighted by BM25_WEIGHT)
-            for bm25_result in bm25_results:
-                doc_id = bm25_result.id
-                if doc_id in hybrid_scores:
-                    hybrid_scores[doc_id] += BM25_WEIGHT * bm25_result.score
-                else:
-                    hybrid_scores[doc_id] = BM25_WEIGHT * bm25_result.score
+                    # Convert L2 distance to similarity if needed
+                    if is_l2:
+                        # Simple transformation: 1 / (1 + distance)
+                        # Assuming distance is squared Euclidean distance from Faiss
+                        sim_score = 1.0 / (1.0 + max(0.0, float(score)))
+                        vector_scores[doc_id] = sim_score
+                    else:
+                        # Inner product / Cosine: higher is better
+                        vector_scores[doc_id] = float(score)
+                    all_doc_ids.add(doc_id)
+
+            # Collect BM25 scores
+            for r in bm25_results:
+                bm25_scores[r.id] = r.score
+                all_doc_ids.add(r.id)
+
+            # 3. Compute normalization parameters
+            # Normalize BM25 scores (divide by max)
+            b_vals = list(bm25_scores.values())
+            b_max = max(b_vals) if b_vals else 1.0
+
+            # Vector scores are usually [0, 1] (L2-sim) or [-1, 1] (Cosine)
+            # We clip negative cosine to 0 to ensure [0, 1] range.
+            # We do NOT min-max normalize vector scores to preserve absolute quality signal
+
+            # 4. Combine scores with normalization
+            hybrid_scores: dict[str, float] = {}
+
+            for doc_id in all_doc_ids:
+                # Vector score processing
+                v_score = vector_scores.get(doc_id, 0.0)
+                # Clip to [0, 1] (handles negative cosine and ensures stability)
+                v_norm = max(0.0, min(1.0, v_score))
+
+                # BM25 score processing
+                b_score = bm25_scores.get(doc_id, 0.0)
+                # Normalize by max observed score (Linear scaling)
+                b_norm = b_score / b_max if b_max > 0 else 0.0
+
+                hybrid_scores[doc_id] = gemma * v_norm + BM25_WEIGHT * b_norm
 
             sorted_hybrid = sorted(hybrid_scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
             results["labels"] = [[doc_id for doc_id, _ in sorted_hybrid]]
@@ -1243,6 +1292,13 @@ class LeannSearcher:
 
     def _init_bm25(self) -> None:
         """Initialize BM25 scorer"""
+        if len(self.passage_manager) > 50000:
+            logger.warning(
+                f"⚠️  Initializing BM25 for {len(self.passage_manager)} documents. "
+                "This requires loading all text into memory and may cause high memory usage. "
+                "Future versions will support disk-based inverted index."
+            )
+
         self.bm25_scorer = BM25Scorer()
         # Load all the files directly
         passages = []
